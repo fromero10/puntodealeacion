@@ -159,18 +159,15 @@ def detect_silences(master_file, threshold_db, min_dur):
 
 # ---------------------------------------------------------------- whisper
 
-def transcribe(master_file, model_size, cache_path):
+def transcribe(audio, model_size, cache_path):
+    """audio: 16 kHz mono float array (decoded with ffmpeg: faster-whisper's own
+    decoder breaks on newer PyAV)."""
     if cache_path and os.path.exists(cache_path):
         with open(cache_path) as f:
             return json.load(f)
     from faster_whisper import WhisperModel
     print("  loading whisper model '%s' (downloads on first run)..." % model_size, flush=True)
     model = WhisperModel(model_size, device="cpu", compute_type="int8")
-    # decode with ffmpeg ourselves: faster-whisper's own decoder breaks on newer PyAV
-    wav = (cache_path or master_file) + ".16k.wav"
-    extract_wav(master_file, wav)
-    audio = load_wav(wav)
-    os.remove(wav)
     # Whisper tends to drop disfluencies; a prompt full of them makes it keep "eh"
     segs, _ = model.transcribe(audio, language="es", word_timestamps=True,
                                vad_filter=True,
@@ -202,6 +199,42 @@ def find_fillers(words, fillers):
         if t in fillers:
             hits.append((w["start"], w["end"], t))
     return hits
+
+
+def suspect_fillers(words, audio, long_factor=6.0, long_min=1.0, gap_min=0.8, gap_db=-6.0):
+    """Likely eh/em/mmm the transcript left out, for review markers (not cuts).
+
+    Whisper drops fillers and stretches a neighbouring word over them, or
+    leaves a gap that still has voice in it. Flags:
+      - words lasting > long_factor x their expected length (and > long_min s)
+      - gaps between words > gap_min s whose level is within gap_db of speech
+    audio: 16 kHz mono float array of the master.
+    Returns [(start, end, reason)] in master time.
+    Defaults tuned on Mistborn R-rated: ~3 in 4 markers are a filler the
+    editor cut; finds ~40% of them.
+    """
+    def level(a, b):
+        x = audio[int(a * SR):int(b * SR)]
+        return 10 * np.log10((x ** 2).mean() + 1e-10) if len(x) else -100.0
+
+    speech = np.median([level(w["start"], w["end"]) for w in words]) if words else -30.0
+    hits = []
+    for w in words:
+        d = w["end"] - w["start"]
+        expected = 0.07 * len(w["word"].strip()) + 0.05
+        if d > long_min and d > long_factor * expected:
+            hits.append((w["start"], w["end"], "long word '%s'" % w["word"].strip()))
+    for a, b in zip(words, words[1:]):
+        if b["start"] - a["end"] > gap_min and level(a["end"], b["start"]) > speech + gap_db:
+            hits.append((a["end"], b["start"], "voiced gap"))
+    hits.sort()
+    merged = []
+    for s, e, r in hits:
+        if merged and s <= merged[-1][1] + 0.1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e), merged[-1][2])
+        else:
+            merged.append((s, e, r))
+    return merged
 
 
 # ---------------------------------------------------------------- cut math
@@ -334,7 +367,7 @@ def to_frames(sec, frame):
     return Fraction(int(round(Fraction(sec) / frame))) * frame
 
 
-def write_fcpxml(path, project, tracks, kept, master_audio=None, timeline=None):
+def write_fcpxml(path, project, tracks, kept, master_audio=None, timeline=None, markers=()):
     """One Final Cut timeline with every camera stacked, all cut identically.
 
     tracks: list of dicts {file, info, offset, muted}; tracks[0] is the main
@@ -343,6 +376,7 @@ def write_fcpxml(path, project, tracks, kept, master_audio=None, timeline=None):
     master_audio: optional {file, info} when the master is a separate audio
     file; it goes in lane -1 and every camera is muted.
     timeline: {width, height, rate} of the project; default: the main camera's.
+    markers: [(start, end, reason)] in master time -> to-do markers "eh?".
     """
     main = timeline or tracks[0]["info"]
     frame = Fraction(main["rate"][1], main["rate"][0])  # timeline frame
@@ -402,6 +436,7 @@ def write_fcpxml(path, project, tracks, kept, master_audio=None, timeline=None):
 
     cursor = Fraction(0)
     spine = []
+    pending = sorted(markers)
     for (ms, me) in kept:
         b = clip_bounds(tracks[0], ms, me)
         if not b:
@@ -418,6 +453,12 @@ def write_fcpxml(path, project, tracks, kept, master_audio=None, timeline=None):
             if cb:
                 shift, cstart, cdur = cb
                 children += clip_xml(master_audio, pstart + shift, cstart, min(cdur, pdur - shift), -1)
+        placed = [m for m in pending if m[1] > ms and m[0] < me]
+        for s, e, why in placed:
+            at = pstart + to_frames(min(max(s, ms) - ms, float(pdur - frame)), frame)
+            children.append('<marker start="%s" duration="%s" value="eh?" completed="0" note=%s/>'
+                            % (fcpxml_time(at), fcpxml_time(frame), quoteattr(why)))
+        pending = [m for m in pending if m not in placed and m[1] > me]
         spine += clip_xml(tracks[0], cursor, pstart, pdur, children=children)
         cursor += pdur
 
@@ -471,6 +512,8 @@ def main():
     ap.add_argument("--whisper-model", default="small",
                     help="whisper model size: tiny, base, small, medium (default small)")
     ap.add_argument("--no-whisper", action="store_true", help="skip filler-word detection")
+    ap.add_argument("--no-markers", action="store_true",
+                    help="don't add 'eh?' review markers for suspected fillers")
     ap.add_argument("--export", default="fcpxml", choices=["fcpxml", "edl", "both", "none"],
                     help="timeline export: fcpxml (default, one Final Cut timeline with all cameras stacked), "
                          "edl (one per camera), both, none")
@@ -530,14 +573,20 @@ def main():
     print("  %d silences >= %.2fs" % (len(silences), args.min_silence), flush=True)
 
     # ---- filler detection
-    filler_hits = []
+    filler_hits, suspects = [], []
     if not args.no_whisper:
         print("transcribing master audio (filler detection)...", flush=True)
-        words = transcribe(args.master, args.whisper_model,
+        full_wav = os.path.join(tmp, "master_full.wav")
+        extract_wav(args.master, full_wav)
+        audio = load_wav(full_wav)
+        words = transcribe(audio, args.whisper_model,
                            os.path.join(args.out, "transcript.json"))
         filler_list = [f.strip() for f in args.fillers.split(",") if f.strip()]
         filler_hits = find_fillers(words, filler_list)
         print("  %d words, %d filler hits (%s)" % (len(words), len(filler_hits), ",".join(filler_list)), flush=True)
+        if not args.no_markers:
+            suspects = suspect_fillers(words, audio)
+            print("  %d suspected fillers -> review markers in Final Cut" % len(suspects), flush=True)
 
     removals = build_removals(silences, filler_hits, args.keep_gap, args.filler_pad, master_dur)
     kept = kept_segments(master_dur, removals)
@@ -553,6 +602,7 @@ def main():
             "removed": [{"start": round(a, 3), "end": round(b, 3), "kind": k} for a, b, k in removals],
             "kept": [{"start": round(a, 3), "end": round(b, 3)} for a, b in kept],
             "offsets": {os.path.basename(c): round(o, 4) for c, o in offsets.items()},
+            "markers": [{"start": round(a, 3), "end": round(b, 3), "reason": r} for a, b, r in suspects],
         }, f, indent=2, ensure_ascii=False)
 
     # ---- Final Cut timeline: master camera on the spine, others stacked above, muted
@@ -566,7 +616,8 @@ def main():
         master_audio = None if master_is_cam else {"file": args.master, "info": minfo, "offset": 0.0}
         project = os.path.splitext(os.path.basename(args.master))[0] + "_autocut"
         out_xml = os.path.join(args.out, project + ".fcpxml")
-        write_fcpxml(out_xml, project, tracks, kept, master_audio, parse_timeline(args.timeline))
+        write_fcpxml(out_xml, project, tracks, kept, master_audio, parse_timeline(args.timeline),
+                     markers=suspects)
         print("final cut timeline: %s" % out_xml, flush=True)
 
     if args.render:
