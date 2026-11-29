@@ -14,8 +14,9 @@ call in the edit.
 ## What it does
 
 1. **Syncs each camera to the master audio** by comparing waveforms (uses each
-   camera's scratch audio, even a bad built-in mic). No clap needed if the
-   cameras record their own audio.
+   camera's scratch audio, even a bad built-in mic). No clap needed. A camera
+   with no audio (e.g. a video-only YouTube download) is synced by matching its
+   picture motion against the other cameras.
 2. **Detects long silences** in the master audio (default: over 0.5 s below
    -35 dB) and trims them, keeping 0.13 s of breathing room on each side (the
    editor leaves ~0.25 s per pause).
@@ -74,8 +75,7 @@ the slow part; normal on CPU).
 
 ### If auto-sync fails
 
-The script reports a confidence for each sync. If you see "LOW CONFIDENCE" or a
-camera recorded no audio of its own, do a clap at the start of the recording
+The script reports a confidence for each sync. If you see "LOW CONFIDENCE", do a clap at the start of the recording
 and pass the offset manually: `--offsets camB.mov=2.35` (positive = the camera
 started recording 2.35 s before the master).
 

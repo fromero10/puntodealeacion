@@ -9,7 +9,8 @@ Usage:
   python3 autocut.py --master master_audio.wav --cams cam1.mp4 cam2.mp4 cam3.mp4 --out out/
 
 Camera sync: automatic waveform cross-correlation of each camera's scratch
-audio against the master audio. Fallback: manual offsets with --offsets.
+audio against the master audio; cameras without audio are matched by picture
+motion against the synced cameras. Fallback: manual offsets with --offsets.
 """
 
 import argparse
@@ -137,6 +138,21 @@ def sync_offset(master, cam, sr=SR):
     second = float(np.max(far)) if far.size else 1e-9
     conf = peak / max(second, 1e-9)
     return lag / sr, conf
+
+
+MOTION_FPS = 30
+
+
+def motion_signal(path, seconds):
+    """Frame-to-frame picture change at MOTION_FPS, detrended: used to sync a
+    camera that has no audio against one that does."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox", "-t", str(seconds), "-i", path,
+                          "-vf", "fps=%d,scale=64:36,format=gray" % MOTION_FPS, "-f", "rawvideo", "-"],
+                         stdout=subprocess.PIPE, check=True).stdout
+    f = np.frombuffer(raw, np.uint8).reshape(-1, 36, 64).astype(np.float32)
+    s = np.abs(np.diff(f, axis=0)).mean((1, 2))
+    s -= np.convolve(s, np.ones(5 * MOTION_FPS) / (5 * MOTION_FPS), "same")  # drop slow changes
+    return (s - s.mean()) / (s.std() + 1e-9)
 
 
 # ---------------------------------------------------------------- silence
@@ -547,6 +563,7 @@ def main():
     mw = load_wav(master_wav)
     cam_infos = {}
     offsets = {}
+    audio_conf = {}
     for cam in args.cams:
         ci = media_info(cam)
         cam_infos[cam] = ci
@@ -556,17 +573,39 @@ def main():
             print("%s: manual offset %.3fs" % (base, offsets[cam]), flush=True)
             continue
         if not ci["has_audio"]:
-            print("%s: NO audio track - cannot auto-sync. Provide --offsets %s=SECONDS"
-                  % (base, base), flush=True)
-            offsets[cam] = 0.0
-            continue
+            continue  # synced by picture below
         cwav = os.path.join(tmp, base + ".wav")
         extract_wav(cam, cwav, seconds=args.sync_window)
         cw = load_wav(cwav)
         off, conf = sync_offset(mw, cw)
         offsets[cam] = off
+        audio_conf[cam] = conf
         flag = "" if conf >= 2.0 else "  (LOW CONFIDENCE %.1f - verify with a clap or set --offsets)" % conf
         print("%s: offset %+.3fs (confidence %.1f)%s" % (base, off, conf, flag), flush=True)
+
+    # cameras without audio: match picture motion against the audio-synced
+    # cameras (other angles of the same room) and keep the clearest match
+    refs = [c for c in audio_conf if cam_infos[c]["has_video"]]
+    motion = {}
+    for cam in args.cams:
+        if cam in offsets:
+            continue
+        base = os.path.basename(cam)
+        if not refs:
+            print("%s: NO audio track and no camera to match its picture - provide --offsets %s=SECONDS"
+                  % (base, base), flush=True)
+            offsets[cam] = 0.0
+            continue
+        print("%s: no audio, syncing by picture..." % base, flush=True)
+        for c in refs + [cam]:
+            if c not in motion:
+                motion[c] = motion_signal(c, args.sync_window)
+        best = max((sync_offset(motion[r], motion[cam], MOTION_FPS) + (r,) for r in refs), key=lambda x: x[1])
+        lag, conf, ref = best
+        offsets[cam] = lag + offsets[ref]
+        flag = "" if conf >= 2.0 else "  (LOW CONFIDENCE %.1f - check the sync or set --offsets)" % conf
+        print("%s: offset %+.3fs by picture vs %s (confidence %.1f)%s"
+              % (base, offsets[cam], os.path.basename(ref), conf, flag), flush=True)
 
     # ---- silence detection (full master)
     print("detecting silences...", flush=True)
