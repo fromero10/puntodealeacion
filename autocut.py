@@ -394,6 +394,7 @@ def write_fcpxml(path, project, tracks, kept, master_audio=None, timeline=None, 
                           info["width"] or 1920, info["height"] or 1080))
         return fmt_ids[key]
 
+    seq_fmt = fmt_id(main)
     for t in tracks:
         fmt_id(t["info"])
     items = tracks + ([master_audio] if master_audio else [])
@@ -467,7 +468,7 @@ def write_fcpxml(path, project, tracks, kept, master_audio=None, timeline=None, 
     lines += [' <library>', '  <event name="Punto de aleación">',
               '   <project name=%s>' % quoteattr(project),
               '    <sequence format="%s" duration="%s" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">'
-              % (fmt_id(main), fcpxml_time(cursor)),
+              % (seq_fmt, fcpxml_time(cursor)),
               '     <spine>'] + ["      " + l for l in spine]
     lines += ['     </spine>', '    </sequence>', '   </project>', '  </event>', ' </library>', '</fcpxml>']
     with open(path, "w") as f:
